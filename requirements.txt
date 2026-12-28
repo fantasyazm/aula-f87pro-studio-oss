@@ -1,0 +1,9 @@
+# Core backend, --mock preview mode & test dependencies
+-r requirements-core.txt
+
+# Real hardware HID & desktop tray / window runtime (optional for --mock / headless CI)
+hidapi>=0.14.0
+pillow>=11.0.0
+pystray>=0.19.5
+pynput>=1.7.7
+pywebview>=5.3; sys_platform == "win32"

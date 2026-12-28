@@ -1,0 +1,158 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f4f4f0;
+  --bg-surface: #ffffff;
+  --bg-muted: #eaeae4;
+  --border-hairline: #e2e2db;
+  --border-strong: #cfcfc6;
+  --ink-primary: #18181b;
+  --ink-secondary: #52525b;
+  --ink-muted: #71717a;
+  --accent: #e5532d;
+  --accent-soft: rgba(229, 83, 45, 0.11);
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  overflow-x: hidden;
+}
+
+/* 精致细腻滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d2d2ca;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9f9f97;
+}
+
+/* 精密浅灰工业风卡片容器 */
+.studio-card {
+  background: #ffffff;
+  border: 1px solid #e2e2db;
+  box-shadow:
+    0 1px 2px rgba(24, 24, 27, 0.035),
+    0 10px 26px -20px rgba(24, 24, 27, 0.16);
+}
+
+/* 统一微按压触感（仅对 transform / opacity 动画，严守合成器属性规范） */
+.btn-tactile {
+  transition:
+    transform 160ms var(--ease-out-expo),
+    opacity 160ms var(--ease-out-expo),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease;
+}
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* 87 键 CNC 阳极氧化铝底座与 PBT 键帽物理质感 */
+.kb-chassis {
+  background: linear-gradient(180deg, #ecece7 0%, #e1e1da 55%, #dadad2 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -2px 5px rgba(24, 24, 27, 0.08),
+    0 22px 48px -22px rgba(24, 24, 27, 0.22),
+    0 4px 10px -4px rgba(24, 24, 27, 0.08);
+  border: 1px solid #d2d2c9;
+}
+
+.kb-well {
+  background: linear-gradient(180deg, #d3d3cb 0%, #d9d9d1 100%);
+  box-shadow:
+    inset 0 2px 6px rgba(24, 24, 27, 0.12),
+    inset 0 0 0 1px rgba(24, 24, 27, 0.04);
+}
+
+.keycap {
+  transition: transform 140ms var(--ease-out-expo), opacity 140ms var(--ease-out-expo);
+  box-shadow:
+    0 2.5px 0 #c6c6bd,
+    0 4px 6px -2px rgba(24, 24, 27, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  will-change: transform;
+}
+
+.keycap:hover {
+  transform: translateY(-0.6px);
+}
+
+.keycap.is-pressed,
+button:active > .keycap {
+  transform: translateY(2px) scale(0.985);
+  box-shadow:
+    0 0.5px 0 #c6c6bd,
+    0 1px 2px rgba(24, 24, 27, 0.12),
+    inset 0 1px 2px rgba(24, 24, 27, 0.09);
+}
+
+.keycap.is-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 机身左右双侧翼导光条 */
+.side-wing-slot {
+  background: linear-gradient(180deg, #c8c8bf 0%, #d2d2ca 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(24, 24, 27, 0.2),
+    0 1px 0 rgba(255, 255, 255, 0.75);
+  transition: transform 180ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+}
+.side-wing-slot:hover {
+  transform: scaleY(1.03);
+}
+.side-wing-slot:active {
+  transform: scaleY(0.97);
+}
+
+.panel-enter {
+  animation: panelFadeIn 300ms var(--ease-out-expo) both;
+}
+
+@keyframes panelFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-enter {
+  animation: toastSlideUp 220ms var(--ease-out-expo) both;
+}
+
+@keyframes toastSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
