@@ -1132,7 +1132,10 @@ def create_app(
 
     @app.post("/api/profiles/import")
     def import_profile(req: ProfileReq) -> dict[str, Any]:
-        profiles.import_profile(req.payload or {})
+        try:
+            profiles.import_profile(req.payload or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         notify_tray()
         return {"ok": True, "profiles": _brief_profiles()}
 
