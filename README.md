@@ -17,7 +17,7 @@
 | **关窗界面内存释放** | 隐藏窗口残留占用 | **完全归 `0`** | 关闭桌面窗口直接终止独立 UI 子进程，完整归还 WebView2 渲染进程内存 |
 | **后台空闲 CPU 占用** | 轮询空转 | **`0.00%`** | `asyncio.Event` 挂起呼吸引擎 + Windows 电源/热插拔事件唤醒，稳态零空转 |
 | **`/api/state` 首屏载荷** | `161 KB` | **`1.7 KB`（瘦身 `~95x`）** | 首屏仅返回 128B LED 配置块与连接摘要，双层 87 键映射按需懒加载 |
-| **自动化单元测试** | — | **`31 / 31` 全通过** | 覆盖双模编解码、安全白名单闸门、三灯独立控制、鉴权拦截、`--mock` 隔离与无 `hidapi`/非 Windows 跨平台导入 |
+| **自动化单元测试** | — | **`47 / 47` 全通过** | 覆盖双模编解码、确定性 Fuzz、API 边界与异常隔离、安全白名单闸门、三灯独立控制、`--mock` 隔离与无 `hidapi`/非 Windows 跨平台导入 |
 
 ---
 
@@ -57,6 +57,8 @@ flowchart TB
 ---
 
 ## 协议与安全防误刷设计
+
+> 完整的 64 字节 HID 缓冲帧结构、双模命令码白名单、校验和/签名规则、Mock/真机状态机图与故障排查表，请参阅 **[协议参考文档（docs/protocol_reference.md）](docs/protocol_reference.md)**。
 
 ### 1. 128 字节 LED 与全局参数块（Read-Modify-Write）
 - 所有灯光与全局设置均封装于固定 `128 B` 配置块（`LED_BLOCK_LEN = 128`），末尾 `2 B` 必须为固件安全魔数 **`5A A5`**。
@@ -154,7 +156,9 @@ aula-f87pro-studio-oss/
 ├── requirements-core.txt      # 跨平台核心与 --mock / CI 测试依赖（零 hidapi）
 ├── requirements.txt           # 完整真机与桌面端依赖清单
 ├── LICENSE                    # MIT License
-├── .github/workflows/ci.yml   # GitHub Actions（无 hidapi/无头 pytest + frontend build）
+├── .github/workflows/ci.yml   # GitHub Actions（Ubuntu + Windows 双平台矩阵测试与构建）
+├── docs/
+│   └── protocol_reference.md  # 64B/520B HID 帧结构、命令码表、状态机与故障排查文档
 ├── backend/
 │   ├── errors.py              # 无第三方依赖通用设备异常定义（DeviceError）
 │   ├── protocol.py            # 双模报文编解码与命令白名单 / 5A A5 安全闸门
@@ -171,7 +175,9 @@ aula-f87pro-studio-oss/
 ├── frontend/                  # React 19 + TypeScript + Tailwind CSS 4 工作台
 └── tests/
     ├── test_protocol.py       # 协议编解码、安全闸门、双模重连与行为单测（23 项）
-    └── test_mock_mode.py      # --mock 隔离、注册表保护、Origin 与跨平台单测（8 项）
+    ├── test_mock_mode.py      # --mock 隔离、注册表保护、Origin 与跨平台单测（8 项）
+    ├── test_protocol_fuzz.py  # 确定性种子协议 Fuzz、坏校验和、截断帧与并发序列化单测（12 项）
+    └── test_api_edge_cases.py # Mock 模式 FastAPI 422 边界、越界参数、幂等性与异常隔离单测（4 项）
 ```
 
 ---
