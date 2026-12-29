@@ -68,14 +68,21 @@ class ApiEdgeCasesTest(unittest.TestCase):
                     {"os_mode": -1},
                     {"os_mode": 3},
                     {"sleep_seconds": -30},
+                    {"sleep_seconds": 45},
                     {"sleep_seconds": 1201},
                     {"win_lock": "not-a-bool"},
+                    {"effect_hw": True},
+                    {"brightness": True},
+                    {"speed": False},
+                    {"color_index": True},
+                    {"os_mode": False},
+                    {"sleep_seconds": False},
                 ]
                 for payload in bad_lighting_payloads:
                     r = client.post("/api/lighting", json=payload, headers=headers)
                     self.assertEqual(r.status_code, 422, msg=f"/api/lighting payload={payload} 应返回 422，实际 {r.status_code}")
 
-                # 2. /api/studio-mode 非法模式与越界色号/亮度/速度均返回 422
+                # 2. /api/studio-mode 非法模式、越界参数与布尔伪装整数均返回 422
                 bad_studio_payloads = [
                     {"mode": "rainbow"},
                     {"mode": ""},
@@ -83,10 +90,13 @@ class ApiEdgeCasesTest(unittest.TestCase):
                     {"color_index": -1},
                     {"color_index": 9},
                     {"color_index": 999},
+                    {"color_index": True},
                     {"brightness": -1},
                     {"brightness": 5},
+                    {"brightness": True},
                     {"speed": -1},
                     {"speed": 5},
+                    {"speed": False},
                     {"ambient_enabled": "maybe"},
                     {"side_enabled": []},
                 ]
@@ -94,10 +104,11 @@ class ApiEdgeCasesTest(unittest.TestCase):
                     r = client.post("/api/studio-mode", json=payload, headers=headers)
                     self.assertEqual(r.status_code, 422, msg=f"/api/studio-mode payload={payload} 应返回 422，实际 {r.status_code}")
 
-                # 3. /api/keymap 越界键层与缺字段返回 422
+                # 3. /api/keymap 越界键层、布尔键层与缺字段返回 422
                 for payload in (
                     {"layer": -1, "updates": {}},
                     {"layer": 2, "updates": {}},
+                    {"layer": True, "updates": {}},
                     {"layer": "zero", "updates": {}},
                     {"layer": 0},
                     {"updates": {}},
@@ -139,9 +150,20 @@ class ApiEdgeCasesTest(unittest.TestCase):
                     {"0": {"kind": "unknown_kind"}},
                     {"0": {"kind": "raw", "raw": [256, 0, 0, 0]}},      # 越界字节
                     {"0": {"kind": "raw", "raw": [1, 2]}},              # 长度不足 4
+                    # 4 类主要 kind 传入 None/容器/布尔/越界必须返回 400 而非 HTTP 500
+                    {"0": {"kind": "key", "usage": None}},
+                    {"0": {"kind": "key", "mods": []}},
+                    {"0": {"kind": "key", "usage": True}},
+                    {"0": {"kind": "consumer", "usage": []}},
+                    {"0": {"kind": "consumer", "usage": None}},
+                    {"0": {"kind": "mouse", "button": None}},
+                    {"0": {"kind": "mouse", "button": {}}},
+                    {"0": {"kind": "macro", "count": None}},
+                    {"0": {"kind": "macro", "macro_index": []}},
+                    {"0": {"kind": "macro", "macro_mode": "invalid"}},
                 ):
                     r = client.post("/api/keymap", json={"layer": 0, "updates": bad_updates}, headers=headers)
-                    self.assertEqual(r.status_code, 400, msg=f"bad_updates={bad_updates} 应返回 400")
+                    self.assertEqual(r.status_code, 400, msg=f"bad_updates={bad_updates} 应返回 400，实际 {r.status_code}")
                 self.assertEqual(client.get("/api/keymaps").json()["keymaps"], km_before)
 
                 # 2. 不存在的配置档 ID 返回 404
@@ -150,22 +172,102 @@ class ApiEdgeCasesTest(unittest.TestCase):
                 self.assertEqual(client.put("/api/profiles/nonexistent", json={"name": "x"}, headers=headers).status_code, 404)
                 self.assertEqual(client.get("/api/profiles/nonexistent/export", headers=headers).status_code, 404)
 
-                # 3. 非法配置档导入（缺字段 / 超 256KB）返回 400 而非 500
-                r_bad_imp = client.post(
+                # 3. 非法配置档导入（缺字段 / 深层脏结构 / 覆盖 Fn / 超 256KB / 名称非法）返回 400 而非 500
+                bad_imports = [
+                    {"name": "broken", "snapshot": {"only_unknown": 1}},
+                    {"name": "bad_km_layer", "snapshot": {"lighting": {}, "keymaps": {"0": "not_a_dict"}}},
+                    {"name": "bad_km_slot", "snapshot": {"lighting": {}, "keymaps": {"0": {"0": "not_a_dict"}}}},
+                    {"name": "bad_km_usage", "snapshot": {"lighting": {}, "keymaps": {"0": {"0": {"kind": "key", "usage": None}}}}},
+                    {"name": "override_fn", "snapshot": {"lighting": {}, "keymaps": {"0": {"59": {"kind": "none"}}}}},
+                    {"name": "bad_brightness", "snapshot": {"lighting": {"brightness": "bad"}, "keymaps": {}}},
+                    {"name": "bad_side_mode", "snapshot": {"lighting": {"side_mode": []}, "keymaps": {}}},
+                    {"name": "bool_brightness", "snapshot": {"lighting": {"brightness": True}, "keymaps": {}}},
+                    {"name": "bad_studio", "snapshot": {"lighting": {}, "keymaps": {}, "studio": {"mode": "invalid"}}},
+                    {"name": "A" * 65, "snapshot": {"lighting": {}, "keymaps": {}}},
+                    {"name": 12345, "snapshot": {"lighting": {}, "keymaps": {}}},
+                    {"name": "huge", "snapshot": {"lighting": {"pad": "A" * (300 * 1024)}, "keymaps": {}}},
+                ]
+                for payload in bad_imports:
+                    r_bad_imp = client.post("/api/profiles/import", json={"payload": payload}, headers=headers)
+                    self.assertEqual(
+                        r_bad_imp.status_code,
+                        400,
+                        msg=f"/api/profiles/import payload={payload.get('name')!r} 应返回 400，实际 {r_bad_imp.status_code}",
+                    )
+
+                # name=None 导入不得落盘为字面量 "None"，必须归一化为 "导入配置"
+                r_null_name = client.post(
                     "/api/profiles/import",
-                    json={"payload": {"name": "broken", "snapshot": {"only_unknown": 1}}},
+                    json={"payload": {"name": None, "snapshot": {"lighting": {"effect_hw": 2}, "keymaps": {"0": {}}}}},
                     headers=headers,
                 )
-                self.assertEqual(r_bad_imp.status_code, 400)
+                self.assertEqual(r_null_name.status_code, 200)
+                imported_names = [p["name"] for p in r_null_name.json()["profiles"]]
+                self.assertIn("导入配置", imported_names)
+                self.assertNotIn("None", imported_names)
 
-                r_huge_imp = client.post(
-                    "/api/profiles/import",
-                    json={"payload": {"name": "huge", "snapshot": {"lighting": {"pad": "A" * (300 * 1024)}, "keymaps": {}}}},
+                # 4. POST /api/profiles 传入自定义 snapshot 必须走同样的 256 KB 体积与深层白名单校验
+                r_create_huge = client.post(
+                    "/api/profiles",
+                    json={"name": "bypass-huge", "snapshot": {"lighting": {"pad": "A" * (300 * 1024)}, "keymaps": {}}},
                     headers=headers,
                 )
-                self.assertEqual(r_huge_imp.status_code, 400)
+                self.assertEqual(r_create_huge.status_code, 400)
 
-                # 4. Mock 设备电量越界值自动钳位至 [0, 100]，非法连接模式抛 ValueError
+                r_create_bad = client.post(
+                    "/api/profiles",
+                    json={"name": "bypass-dirty", "snapshot": {"lighting": {"brightness": "bad"}, "keymaps": {}}},
+                    headers=headers,
+                )
+                self.assertEqual(r_create_bad.status_code, 400)
+
+                r_create_clean = client.post(
+                    "/api/profiles",
+                    json={
+                        "name": "cleaned",
+                        "snapshot": {
+                            "lighting": {"effect_hw": 1, "brightness": 3, "evil_field": "drop_me"},
+                            "keymaps": {"0": {}},
+                            "extra_top": "drop_me",
+                        },
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(r_create_clean.status_code, 200)
+                saved_snap = r_create_clean.json()["profile"]["snapshot"]
+                self.assertEqual(set(saved_snap.keys()), {"lighting", "keymaps"})
+                self.assertNotIn("evil_field", saved_snap["lighting"])
+
+                # 5. 超大请求体 (> 512 KB) 在 JSON 反序列化前直接返回 413
+                huge_body = ('{"payload": {"name": "xxl", "pad": "' + ("B" * (600 * 1024)) + '"}}').encode("utf-8")
+                r_413 = client.post(
+                    "/api/profiles/import",
+                    content=huge_body,
+                    headers={**headers, "Content-Type": "application/json"},
+                )
+                self.assertEqual(r_413.status_code, 413)
+
+                # 6. 即便磁盘快照被外部篡改，apply_profile 也返回 400 而不触发 HTTP 500
+                pid = r_create_clean.json()["profile"]["id"]
+                raw_prof = _profiles.get_profile(pid)
+                assert raw_prof is not None
+                raw_prof["snapshot"] = {"lighting": {"brightness": "corrupted"}, "keymaps": {"0": "corrupted"}}
+                r_apply_corrupt = client.post(f"/api/profiles/{pid}/apply", headers=headers)
+                self.assertEqual(r_apply_corrupt.status_code, 400)
+
+                # 7. 配置档总数达 100 上限后继续创建返回 400
+                _profiles._data["profiles"] = [
+                    {"id": f"p{i}", "name": f"P{i}", "created_at": 0, "updated_at": 0, "snapshot": {"lighting": {}, "keymaps": {}}}
+                    for i in range(100)
+                ]
+                r_cap = client.post(
+                    "/api/profiles/import",
+                    json={"payload": {"name": "overflow", "snapshot": {"lighting": {}, "keymaps": {}}}},
+                    headers=headers,
+                )
+                self.assertEqual(r_cap.status_code, 400)
+
+                # 8. Mock 设备电量越界值自动钳位至 [0, 100]，非法连接模式抛 ValueError
                 self.assertEqual(dev.set_mock_connection(battery=-50)["battery"], 0)
                 self.assertEqual(dev.set_mock_connection(battery=250)["battery"], 100)
                 with self.assertRaises(ValueError):
@@ -303,6 +405,65 @@ class ApiEdgeCasesTest(unittest.TestCase):
                 finally:
                     dev.factory_reset = orig_reset  # type: ignore[method-assign]
                 self.assertEqual(client.post("/api/factory-reset", headers=headers).status_code, 200)
+
+    def test_profile_export_import_apply_roundtrip_and_rename_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _dev, _profiles, client, headers = self._build_env(tmp)
+            with client:
+                client.get("/api/state")
+                # 修改灯光与 FN1 键映射后新建配置档
+                self.assertEqual(
+                    client.post(
+                        "/api/studio-mode",
+                        json={"mode": "static", "color_index": 3, "brightness": 3, "side_enabled": True},
+                        headers=headers,
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/api/keymap",
+                        json={"layer": 1, "updates": {"0": {"kind": "consumer", "usage": 0x00CD}}},
+                        headers=headers,
+                    ).status_code,
+                    200,
+                )
+
+                # 新建 -> 导出 -> 导入 -> 应用完整闭环（确保深层校验不误杀真实导出快照）
+                r_new = client.post("/api/profiles", json={"name": "编码专注"}, headers=headers)
+                self.assertEqual(r_new.status_code, 200)
+                pid = r_new.json()["profile"]["id"]
+
+                r_exp = client.get(f"/api/profiles/{pid}/export", headers=headers)
+                self.assertEqual(r_exp.status_code, 200)
+                exported = r_exp.json()
+
+                r_imp = client.post("/api/profiles/import", json={"payload": exported}, headers=headers)
+                self.assertEqual(r_imp.status_code, 200)
+                imported_id = r_imp.json()["profiles"][-1]["id"]
+
+                # 切到其他状态后再应用导入档，必须完整恢复且无 400/500
+                client.post("/api/studio-mode", json={"mode": "off", "all_off": True}, headers=headers)
+                r_app = client.post(f"/api/profiles/{imported_id}/apply", headers=headers)
+                self.assertEqual(r_app.status_code, 200)
+                self.assertEqual(r_app.json()["studio_light"]["mode"], "static")
+                self.assertEqual(r_app.json()["studio_light"]["color_index"], 3)
+
+                # POST /api/profiles 传入空 snapshot 对象缺必要字段必须 400
+                r_empty_snap = client.post(
+                    "/api/profiles",
+                    json={"name": "empty", "snapshot": {}},
+                    headers=headers,
+                )
+                self.assertEqual(r_empty_snap.status_code, 400)
+
+                # 重命名超过 64 字符必须返回 400
+                r_long_rename = client.put(
+                    f"/api/profiles/{pid}",
+                    json={"name": "X" * 65},
+                    headers=headers,
+                )
+                self.assertEqual(r_long_rename.status_code, 400)
 
 
 if __name__ == "__main__":

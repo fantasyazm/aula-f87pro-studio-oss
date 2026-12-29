@@ -59,7 +59,7 @@ C_CMD_RESET = 0x11
 # 有线 0x08 实时帧必须严格使用固定 8 字节头，严禁改动 sub/index/len
 WIRED_REALTIME_HEADER = bytes([0x06, 0x08, 0x00, 0x00, 0x01, 0x00, 0x7A, 0x01])
 
-# 发包合法命令白名单（绝对禁止任何未验证的 Bootloader / Flash 擦除类命令）
+# 发包合法基础命令白名单（绝对禁止任何未验证的 Bootloader / Flash 擦除类命令）
 ALLOWED_WIRED_CMDS = frozenset({
     C_CMD_KEYMAP,
     C_CMD_LED,
@@ -75,6 +75,31 @@ ALLOWED_WIRELESS_CMDS = frozenset({
     W_CMD_PALETTE,
     W_CMD_STATUS,
     W_CMD_REALTIME,
+})
+
+# 发包完整合法字节码白名单（显式枚举允许的读/写命令字节，拦断不支持读标志的 0x46/0x47/0xC8/0x88/0x91）
+ALLOWED_WIRED_OPCODES = frozenset({
+    C_CMD_KEYMAP,
+    C_CMD_KEYMAP | C_READ_FLAG,   # 0x83
+    C_CMD_LED,
+    C_CMD_LED | C_READ_FLAG,      # 0x84
+    C_CMD_REALTIME,               # 0x08（仅写，严禁 0x88 绕过固定帧头校验）
+    C_CMD_PALETTE,
+    C_CMD_PALETTE | C_READ_FLAG,  # 0x8A
+    C_CMD_RESET,                  # 0x11（仅写，禁止 0x91）
+})
+ALLOWED_WIRELESS_OPCODES = frozenset({
+    W_CMD_KEYMAP,
+    W_CMD_KEYMAP | W_READ_FLAG,   # 0x41
+    W_CMD_LED,
+    W_CMD_LED | W_READ_FLAG,      # 0x44
+    W_CMD_RESET,                  # 0x06（仅写，禁止 0x46）
+    W_CMD_ONLINE,                 # 0x07（不置 0x40，禁止 0x47）
+    W_CMD_PALETTE,
+    W_CMD_PALETTE | W_READ_FLAG,  # 0x49
+    W_CMD_STATUS,                 # 0x0A
+    W_CMD_STATUS | W_READ_FLAG,   # 0x4A
+    W_CMD_REALTIME,               # 0x88（仅写，禁止 0xC8）
 })
 
 # ---- 载荷与块结构常量 ----
@@ -122,7 +147,7 @@ def assert_safe_wired_packet(pkt: bytes | bytearray) -> None:
         raise ValueError(f"有线报文长度非法: 期望 {C_REPORT_LEN}，实际 {len(pkt)}")
     if pkt[0] != C_REPORT_ID:
         raise ValueError(f"有线报文 Report ID 非法: 0x{pkt[0]:02X}")
-    if (pkt[1] & 0x7F) not in ALLOWED_WIRED_CMDS:
+    if pkt[1] not in ALLOWED_WIRED_OPCODES:
         raise ValueError(f"禁止发送未授权的有线命令: 0x{pkt[1]:02X}")
     if pkt[1] == C_CMD_REALTIME and bytes(pkt[:8]) != WIRED_REALTIME_HEADER:
         raise ValueError("有线实时灯效帧头非法，拒绝发送")
@@ -137,22 +162,29 @@ def assert_safe_wireless_packet(pkt: bytes | bytearray) -> None:
     if pkt[0] != W_REPORT_ID:
         raise ValueError(f"无线报文 Report ID 非法: 0x{pkt[0]:02X}")
     cmd = pkt[1]
-    base = cmd & ~W_READ_FLAG if (cmd & W_READ_FLAG and cmd != W_CMD_REALTIME) else cmd
-    if base not in ALLOWED_WIRELESS_CMDS:
+    if cmd not in ALLOWED_WIRELESS_OPCODES:
         raise ValueError(f"禁止发送未授权的无线命令: 0x{cmd:02X}")
     if pkt[19] != wireless_checksum(pkt):
         raise ValueError("无线报文校验和错误，拒绝发送")
 
 
 def wireless_build_packet(cmd: int, total: int, index: int, sub: int, chunk: bytes) -> bytes:
+    if isinstance(cmd, bool) or not isinstance(cmd, int) or not (0 <= cmd <= 0xFF):
+        raise ValueError(f"无线命令码越界 (0..255): {cmd!r}")
+    if isinstance(total, bool) or not isinstance(total, int) or not (1 <= total <= 127):
+        raise ValueError(f"无线分片总数越界 (1..127): {total!r}")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index <= 0xFF):
+        raise ValueError(f"无线分片索引越界 (0..255): {index!r}")
+    if isinstance(sub, bool) or not isinstance(sub, int) or not (0 <= sub <= 0x0F):
+        raise ValueError(f"无线子通道越界 (0..15): {sub!r}")
     if len(chunk) > W_CHUNK:
         raise ValueError(f"无线单包载荷不能超过 {W_CHUNK} 字节")
     p = bytearray(W_PACKET_LEN)
     p[0] = W_REPORT_ID
-    p[1] = cmd & 0xFF
-    p[2] = total & 0xFF
-    p[3] = index & 0xFF
-    p[4] = ((sub << 4) | len(chunk)) & 0xFF
+    p[1] = cmd
+    p[2] = total
+    p[3] = index
+    p[4] = (sub << 4) | len(chunk)
     p[5:5 + len(chunk)] = chunk
     p[19] = wireless_checksum(p)
     return bytes(p)
@@ -185,13 +217,16 @@ def wireless_parse_packet(raw: bytes | list[int]) -> WirelessReply | None:
     b = bytes(raw[:W_PACKET_LEN])
     if wireless_checksum(b) != b[19]:
         return None
+    payload_len = b[4] & 0x0F
+    if payload_len > W_CHUNK:
+        return None
     return WirelessReply(
         cmd=b[1] & 0x7F,
         error=bool((b[1] & 0x80) or (b[2] & 0x80)),
         total=b[2] & 0x7F,
         index=b[3],
         sub=(b[4] >> 4) & 0x0F,
-        data=b[5:5 + min(W_CHUNK, b[4] & 0x0F)],
+        data=b[5:5 + payload_len],
     )
 
 
