@@ -177,6 +177,69 @@ def _battery_tier(
     }
 
 
+_MAX_REQUEST_BODY_BYTES = 512 * 1024
+_VALID_SLEEP_SECONDS = frozenset(int(opt["seconds"]) for opt in SLEEP_OPTIONS)
+
+
+def _reject_bool_for_int(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("整数字段不接受布尔值")
+    return v
+
+
+class _BodySizeLimitMiddleware:
+    """前置请求体字节上限守卫（512 KB），在 JSON 反序列化前流式拦断超大载荷。"""
+
+    def __init__(self, app: Any, max_bytes: int = _MAX_REQUEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        if scope.get("type") != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        for k, v in scope.get("headers", ()):
+            if k.lower() == b"content-length":
+                try:
+                    if int(v.decode("ascii").strip()) > self.max_bytes:
+                        resp = JSONResponse({"detail": "请求体大小超过 512 KB 限制"}, status_code=413)
+                        await resp(scope, receive, send)
+                        return
+                except ValueError:
+                    pass
+                break
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                break
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > self.max_bytes:
+                resp = JSONResponse({"detail": "请求体大小超过 512 KB 限制"}, status_code=413)
+                await resp(scope, receive, send)
+                return
+            if chunk:
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+
+        full_body = b"".join(chunks)
+        sent_body = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 class LightingPatchReq(BaseModel):
     effect_hw: int | None = None
     brightness: int | None = Field(default=None, ge=0, le=BRIGHTNESS_MAX)
@@ -186,11 +249,23 @@ class LightingPatchReq(BaseModel):
     os_mode: int | None = Field(default=None, ge=0, le=2)
     sleep_seconds: int | None = Field(default=None, ge=0, le=1200)
 
+    @field_validator("effect_hw", "brightness", "speed", "color_index", "os_mode", "sleep_seconds", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, v: Any) -> Any:
+        return _reject_bool_for_int(v)
+
     @field_validator("effect_hw")
     @classmethod
     def _validate_effect_hw(cls, v: int | None) -> int | None:
         if v is not None and v not in EFFECT_BY_HW:
             raise ValueError(f"不支持的硬件灯效 ID: {v}")
+        return v
+
+    @field_validator("sleep_seconds")
+    @classmethod
+    def _validate_sleep_seconds(cls, v: int | None) -> int | None:
+        if v is not None and v not in _VALID_SLEEP_SECONDS:
+            raise ValueError(f"不支持的休眠时长档位（秒）: {v}")
         return v
 
 
@@ -203,10 +278,20 @@ class StudioModeReq(BaseModel):
     ambient_enabled: bool | None = None
     side_enabled: bool | None = None
 
+    @field_validator("color_index", "brightness", "speed", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, v: Any) -> Any:
+        return _reject_bool_for_int(v)
+
 
 class KeymapUpdateReq(BaseModel):
     layer: int = Field(ge=0, le=1)
     updates: dict[str, dict[str, Any]]
+
+    @field_validator("layer", mode="before")
+    @classmethod
+    def _reject_bool_layer(cls, v: Any) -> Any:
+        return _reject_bool_for_int(v)
 
 
 class ProfileReq(BaseModel):
@@ -750,6 +835,7 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(_BodySizeLimitMiddleware, max_bytes=_MAX_REQUEST_BODY_BYTES)
 
     @app.middleware("http")
     async def verify_local_session(request: Request, call_next):
@@ -1032,7 +1118,7 @@ def create_app(
         try:
             async with flash_guard():
                 return {"ok": True, **(await asyncio.to_thread(device.set_keymap_entries, req.layer, req.updates))}
-        except (DeviceError, ValueError) as exc:
+        except (DeviceError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/factory-reset")
@@ -1059,13 +1145,16 @@ def create_app(
 
     @app.post("/api/profiles")
     async def create_profile(req: ProfileReq) -> dict[str, Any]:
-        if req.snapshot:
-            snap = req.snapshot
-        else:
-            async with flash_guard():
-                full = await asyncio.to_thread(device.read_full_state, False)
-            snap = ProfileStore._extract_snapshot({**full, "studio_light": dict(studio)})
-        prof = profiles.create_profile(req.name, snap, set_active=True)
+        try:
+            if req.snapshot is not None:
+                prof = profiles.create_profile(req.name, req.snapshot, set_active=True, require_all_keys=True)
+            else:
+                async with flash_guard():
+                    full = await asyncio.to_thread(device.read_full_state, False)
+                snap = ProfileStore._extract_snapshot({**full, "studio_light": dict(studio)})
+                prof = profiles.create_profile(req.name, snap, set_active=True)
+        except (DeviceError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         notify_tray()
         return {"ok": True, "profile": prof, "profiles": _brief_profiles(), "active_profile_id": profiles.get_active_id()}
 
@@ -1078,6 +1167,8 @@ def create_app(
             profiles.update_profile_snapshot(pid, snap)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "profiles": _brief_profiles()}
 
     @app.post("/api/profiles/{pid}/apply")
@@ -1086,10 +1177,14 @@ def create_app(
         if not prof:
             raise HTTPException(status_code=404, detail="配置档不存在")
         try:
-            snap = dict(prof["snapshot"]) if isinstance(prof["snapshot"], dict) else {}
+            snap = profiles.sanitize_snapshot(prof.get("snapshot"), require_all_keys=False)
             st_meta = snap.get("studio") if isinstance(snap.get("studio"), dict) else None
             async with flash_guard():
-                if isinstance(st_meta, dict) and isinstance(st_meta.get("color_index"), int):
+                if (
+                    isinstance(st_meta, dict)
+                    and isinstance(st_meta.get("color_index"), int)
+                    and not isinstance(st_meta.get("color_index"), bool)
+                ):
                     cidx = max(0, min(len(NINE_COLOR_PRESETS) - 1, int(st_meta["color_index"])))
                     studio["color_index"] = cidx
                     if st_meta.get("mode") == "static" or (snap.get("lighting") or {}).get("effect_hw") == 1:
@@ -1105,7 +1200,7 @@ def create_app(
             notify_tray()
             hub.publish({"type": "studio_updated", "studio_light": dict(studio), "lighting": st.get("lighting")})
             return {"ok": True, **st, "profiles": _brief_profiles(), "active_profile_id": pid, "autostart": _get_autostart_state(), "studio_light": dict(studio)}
-        except (DeviceError, ValueError) as exc:
+        except (DeviceError, ValueError, TypeError, AttributeError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/profiles/{pid}")
@@ -1114,6 +1209,8 @@ def create_app(
             profiles.rename_profile(pid, req.name)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         notify_tray()
         return {"ok": True, "profiles": _brief_profiles()}
 

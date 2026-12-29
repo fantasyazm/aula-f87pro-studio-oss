@@ -66,13 +66,13 @@ USB Full-Speed HID 端点以 **64 字节**为基本传输单位。AULA F87 Pro �
 | `0x13` / `19` | `1 B` | `OFF_SIDE_COLOR` | `0..7` | 机身侧翼灯颜色槽 |
 | `0x14` / `20` | `1 B` | `OFF_SIDE_BRIGHTNESS` | `0..4` | 机身侧翼灯亮度（5 档） |
 | `0x15` / `21` | `1 B` | `OFF_SIDE_SPEED` | `0..2` | 机身侧翼灯速度（3 档） |
-| `0x18` / `24` | `1 B` | `OFF_SLEEP` | `0, 2, 3, 4, 6, 8, 10, 20, 30, 40` | 自动休眠时间（单位 `30s`，`0`=永不休眠，最大 `40`=20 分钟） |
+| `0x18` / `24` | `1 B` | `OFF_SLEEP` | `0, 2, 3, 4, 6, 8, 10, 20, 30, 40` | 自动休眠时间（单位 `30s`，`0`=永不休眠，最大 `40`=20 分钟）。API 层 `/api/lighting` 强校验秒数属于 `SLEEP_OPTIONS` 枚举档位；底层 `patch_led_block()` 先钳位至 `[0, 1200]` 再按 `sec // 30` 写入，`parse_led_block()` 回读 `raw[24] * 30` 若不在枚举集合内则吸附至最近合法档位 |
 | `0x1B` / `27` | `1 B` | `OFF_OS_MODE` | `0..2` | 键盘系统模式（`0`=Windows、`1`=Android、`2`=macOS） |
 | `0x1C` / `28` | `1 B` | `OFF_AMBIENT_MODE` | `0..4` | 方向键上方 RGB 氛围灯 / 电量灯条模式（`0`=关、`3`=常亮） |
 | `0x1D` / `29` | `1 B` | `OFF_AMBIENT_COLOR` | `0..7` | 氛围灯颜色槽（电量联动：`<30%` 槽 `4`、`30–80%` 槽 `1`、`>80%`/有线默认 槽 `6`） |
 | `0x1E` / `30` | `1 B` | `OFF_AMBIENT_BRIGHTNESS` | `0..4` | 氛围灯亮度（5 档） |
 | `0x1F` / `31` | `1 B` | `OFF_AMBIENT_SPEED` | `0..2` | 氛围灯速度（3 档） |
-| `0x3A..0x61` / `58..97` | `40 B` | `OFF_SLOTS` | `20 × 2B` | 各灯效独立参数槽（偏移 `58 + slot * 2`）：`byte0 = brightness (0..4)`，`byte1 = (speed << 4) \| color (0..7)`，其中 `color == 7` 表示多彩模式 |
+| `0x3A..0x61` / `58..97` | `40 B` | `OFF_SLOTS` | `20 × 2B` | 各灯效独立参数槽（偏移 `58 + slot * 2`）：`byte0 = brightness (0..4)`，`byte1 = (speed << 4) \| color`，其中主背光 `speed` 值域 `0..4`（5 档，`SPEED_MAX=4`）、`color` 值域 `0..7`（`7` 表示多彩模式）；`effect_hw` 到 `slot` 为非线性映射：`1..18 -> 0..17`、`21 (custom) -> 18`、`0 (off) -> 19` |
 | `0x7E..0x7F` / `126..127` | `2 B` | `LED_MAGIC` | 固定 `5A A5` | 固件安全尾签名，缺失则拒绝解析与写入 |
 
 #### B. 512 字节按键层（`KEYMAP_BYTES = 512 = 8 × 64B`）与 4 字节键槽编码
@@ -85,8 +85,9 @@ USB Full-Speed HID 端点以 **64 字节**为基本传输单位。AULA F87 Pro �
 | `key`（普通/组合键） | `0x00` | `mods` | `0x00` | `usage` | `mods` 为 8 位修饰键掩码（`LCtrl=0x01 .. RWin=0x80`），单修饰键（`0xE0..0xE7`）自动转为 `mods` 且 `usage=0` |
 | `mouse`（鼠标键） | `0x01` | `0x00` | `0x00` | `button` | 左键 `0x01` / 右键 `0x02` / 中键 `0x04` / 后退 `0x08` / 前进 `0x10` |
 | `consumer`（多媒体） | `0x02` | `0x00` | `usage >> 8` | `usage & 0xFF` | USB HID Usage Page `0x0C` 16 位大端码（如播放/暂停 `0x00CD`） |
-| `macro`（宏引用解码） | `0x03` | `mode` | `count` | `macro_index` | `mode`: `1`=once, `2`=hold, `4`=toggle；`count`: `1..255`；`macro_index`: `0..31` |
-| `special`（固件特殊键） | `0x07` / `0x08` | 参数 | 参数 | 参数 | 锁 Win、蓝牙通道、系统模式、灯效快捷键等内置动作 |
+| `macro`（宏引用，支持编解码） | `0x03` | `mode` | `count` | `macro_index` | `mode`: `1`=once, `2`=hold, `4`=toggle；`count`: `1..255`；`macro_index`: `0..31`（可由 `encode_slot` 编码写入并由 `decode_slot` 解码） |
+| `special`（固件特殊键） | `0x07` / `0x08` | 参数 | 参数 | 参数 | 锁 Win、蓝牙通道、系统模式、灯效快捷键等内置动作（通过 `raw` 4 字节数组编解码） |
+| `raw`（原始 4 字节透传） | `b0` | `b1` | `b2` | `b3` | 未归类固件 4 字节槽位解码为 `kind="raw"`，支持通过 `{"kind": "raw", "raw": [b0, b1, b2, b3]}` 原样编码写入（每字节严格校验 `0..255` 整数且拒绝布尔值） |
 | `fn`（Fn 切层键） | `0x0D` | `0x00` | `0x00` | `0x00` | 基础层 `matrix=59` 强保护键 |
 
 #### C. 490 字节调色板（`PALETTE_LEN = 490`）
@@ -118,44 +119,52 @@ USB Full-Speed HID 端点以 **64 字节**为基本传输单位。AULA F87 Pro �
 | `0x03` | `C_CMD_KEYMAP` | `0x83` | `0` (L0) / `1` (L1) | `512 B` | 是 | 读写双层 87 键映射（含 `00 00 5A A5` 签名） |
 | `0x04` | `C_CMD_LED` | `0x84` | `0` | `128 B` | 是 | 读写 128B LED 与全局参数块（含 `5A A5` 签名） |
 | `0x08` | `C_CMD_REALTIME` | — | 固定 `0x00` | `378 B` (`126×3`) | **否（纯 RAM）** | 固定 8B 头 `06 08 00 00 01 00 7A 01` 逐键实时帧 |
-| `0x0A` | `C_CMD_PALETTE` | `0x8A` | `0` | `512 B`（前 490B + `506..508` 魔数） | 是 | 读写硬件调色板 |
+| `0x0A` | `C_CMD_PALETTE` | `0x8A` | `0` | `512 B`（前 490B + `506..507` 魔数 `5A A5`） | 是 | 读写硬件调色板 |
 | `0x11` | `C_CMD_RESET` | — | `0` | `1 B` (`0x00`) | 是 | 恢复出厂设置 |
 
 ### 3.3 安全闸门显式拦截的高危 / 非白名单命令
 
-所有未列入 `ALLOWED_WIRED_CMDS` / `ALLOWED_WIRELESS_CMDS` 的命令码（包括但不限于原厂已移除的宏/自定义写命令有线 `0x05`/`0x06`、无线 `0x02`/`0x03`，以及任何固件升级、Bootloader 跳转、Flash 整片擦除类命令）在发包前均会被 `assert_safe_wired_packet()` / `assert_safe_wireless_packet()` 抛出 `ValueError` 直接拦截。
+发包安全闸门采用**完整字节码白名单**校验（不再做宽松位掩码折叠）：
+- 无线允许发包完整字节集合 `ALLOWED_WIRELESS_OPCODES = {0x01, 0x41, 0x04, 0x44, 0x06, 0x07, 0x09, 0x49, 0x0A, 0x4A, 0x88}`；不支持 `0x40` 读标志的 `0x46` (`0x06|0x40`)、`0x47` (`0x07|0x40`)、`0xC8` (`0x88|0x40`) 均显式拦截；
+- 有线允许发包完整字节集合 `ALLOWED_WIRED_OPCODES = {0x03, 0x83, 0x04, 0x84, 0x08, 0x0A, 0x8A, 0x11}`；不支持 `0x80` 读标志的 `0x88` (`0x08|0x80`) 与 `0x91` (`0x11|0x80`) 均显式拦截（同时杜绝 `0x88` 绕过有线实时帧固定头校验）。
+
+所有未列入 `ALLOWED_WIRED_OPCODES` / `ALLOWED_WIRELESS_OPCODES` 的命令码（包括但不限于原厂已移除的宏/自定义写命令有线 `0x05`/`0x06`、无线 `0x02`/`0x03`，上述 5 个未定义读 opcode，以及任何固件升级、Bootloader 跳转、Flash 整片擦除类命令）在发包前均会被 `assert_safe_wired_packet()` / `assert_safe_wireless_packet()` 抛出 `ValueError` 直接拦截。
 
 ---
 
 ## 4. 校验和、发包前安全闸门与 Flash 冷静期规则
 
-### 4.1 2.4G 无线校验和算法
+### 4.1 2.4G 无线校验和与帧闸门规则
 
 ```text
 checksum = (pkt[0] + pkt[1] + ... + pkt[18]) mod 256
 pkt[19]  = checksum & 0xFF
 ```
 
-- 发包前：`assert_safe_wireless_packet(pkt)` 校验 `len(pkt) == 20`、`pkt[0] == 0x13`、去除读标志位 `0x40`（`0x88` 实时帧除外）后的命令码位于 `ALLOWED_WIRELESS_CMDS`，且 `pkt[19] == sum(pkt[:19]) & 0xFF`。
-- 收包后：`wireless_parse_packet(raw)` 校验 `len(raw) >= 20`、`raw[0] == 0x13` 且 `sum(raw[:19]) & 0xFF == raw[19]`，任一项不符立即返回 `None` 丢弃损坏帧。
+- 组包校验：`wireless_build_packet()` 强校验 `cmd ∈ [0, 255]`、`total ∈ [1, 127]`、`index ∈ [0, 255]`、`sub ∈ [0, 15]`、`len(chunk) ≤ 14`（并拒绝布尔值），防止越界静默截断。
+- 发包前：`assert_safe_wireless_packet(pkt)` 校验 `len(pkt) == 20`、`pkt[0] == 0x13`、`pkt[1] in ALLOWED_WIRELESS_OPCODES`（拦截未定义读命令 `0x46`/`0x47`/`0xC8` 等），且 `pkt[19] == sum(pkt[:19]) & 0xFF`。
+- 收包后：`wireless_parse_packet(raw)` 校验 `len(raw) >= 20`、`raw[0] == 0x13`、`sum(raw[:19]) & 0xFF == raw[19]` 且 `(raw[4] & 0x0F) <= 14`，任一项不符立即返回 `None` 丢弃损坏帧。
 
-### 4.2 USB-C 有线发包闸门规则
+### 4.2 USB-C 有线发包闸门与回包解析规则
 
 `assert_safe_wired_packet(pkt)` 在调用 `send_feature_report()` 前强制校验 5 项不变量：
 1. 报文长度严格等于 `520` 字节；
 2. `pkt[0] == 0x06`；
-3. `(pkt[1] & 0x7F) in ALLOWED_WIRED_CMDS`；
+3. `pkt[1] in ALLOWED_WIRED_OPCODES`（显式拒绝 `0x88`、`0x91` 等未定义读命令）；
 4. 若 `pkt[1] == 0x08`（实时帧），前 8 字节必须严格等于 `06 08 00 00 01 00 7A 01`；
 5. 若 `pkt[1] == 0x04`（LED 块写入），`pkt[134:136]`（即载荷末尾 2 字节）必须严格等于 `5A A5`。
+
+> **回包解析说明**：`wired_parse_reply(raw, expected_cmd, expected_sub, length)` 校验 `len(raw) >= 8 + length` 且 `raw[0] == 0x06`、`raw[1] == expected_cmd`、`raw[2] == expected_sub` 后截取 `raw[8 : 8 + length]`；为兼容真机固件回包头零填充差异，该方法**不校验**回包的 `total` (`raw[4]`)、`index` (`raw[5]`) 与 `size_le` (`raw[6:8]`) 字段。
 
 ### 4.3 Flash 写互斥与冷静期护栏
 
 为避免 20 FPS 纯 RAM 实时呼吸帧与持久化 Flash 写入（LED / Keymap / Palette / Reset）在固件 MCU 内并发冲突：
 - **应用层串行闸门 (`flash_guard`)**：`backend/server.py` 所有写 Flash 与读键层接口必须持有 `flash_lock`，置 `stream_paused = True` 并等待 `60ms` 让在途实时帧排空。
-- **传输层冷静期 (`_flash_busy_until`)**：
+- **传输层冷静期 (`_flash_busy_until`) 与写后等待**：
   - 有线刚建立连接或拔插重连：立即挂起 **`3.0s`** 冷静期（避免上电初始化期间 `0x08` 抢跑）；
-  - 写入 LED / 调色板 / 按键层前预置 **`1.2s`**，写入后追加有线 **`0.65s`** / 无线 **`0.22s`** 冷静期；
-  - 恢复出厂设置预置 **`1.8s`**；
+  - 写入 LED 块（`_write_led_block`）：写前预置 **`1.2s`**；写后无线执行 `sleep(0.08)` + 追加 **`0.22s`** 冷静期，有线执行 `sleep(0.35)` + 追加 **`0.65s`** 冷静期；
+  - 写入调色板（`ensure_palette_color`）与按键层（`set_keymap_entries`）：写前预置 **`1.2s`**；写后无线执行 `sleep(0.25)`、有线执行 `sleep(0.35)`，双模随后统一追加 **`0.65s`** 冷静期；
+  - 恢复出厂设置（`factory_reset`）：写前预置 **`1.8s`**，写后等待 `sleep(1.2)` 再刷新状态；
   - 实时帧连续失败 3 次触发 **`2.0s`** 退避（若为底层异常则主动关闭失效句柄并标记离线，等待热插拔重连）。
 
 ---
@@ -204,8 +213,8 @@ stateDiagram-v2
     WiredOnline --> SystemInactive: 睡眠 / 息屏 / 锁屏
     WiredOnline --> Disconnected: 拔线 / OSError / 连续 3 次实时帧异常
 
-    FlashWriting --> WiredOnline: 有线写入完成 + 0.65s 冷静期
-    FlashWriting --> WirelessOnline: 无线逐片 ACK 完成 + 0.22s 冷静期
+    FlashWriting --> WiredOnline: 有线写入完成 + sleep(0.35) + 0.65s 冷静期
+    FlashWriting --> WirelessOnline: 无线完成 (LED: 0.08s+0.22s / Keymap·Palette: 0.25s+0.65s)
     FlashWriting --> Disconnected: 底层 OSError 关闭失效句柄
 
     SystemInactive --> SystemInactive: 保持全灭 (effect_hw=0)\n睡眠期重连禁止亮灯

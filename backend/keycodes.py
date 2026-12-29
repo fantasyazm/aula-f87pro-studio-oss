@@ -187,47 +187,62 @@ def decode_slot(raw4: bytes | list[int]) -> dict[str, Any]:
     return {"kind": "raw", "label": f"特殊 {hex_code.upper()}", "short": "特殊", "raw": [b0, b1, b2, b3], "hex": hex_code}
 
 
+def _as_int(value: Any, field: str, *, min_val: int, max_val: int) -> int:
+    """严格整数转换与范围校验：拒绝布尔值、空值、浮点及容器类型，统一抛出 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{field} 不能为布尔值: {value!r}")
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str):
+        try:
+            val = int(value.strip(), 10)
+        except ValueError as exc:
+            raise ValueError(f"{field} 必须为整数: {value!r}") from exc
+    else:
+        raise ValueError(f"{field} 必须为整数: {value!r}")
+    if not (min_val <= val <= max_val):
+        raise ValueError(f"{field} 超出有效范围 ({min_val}..{max_val}): {val}")
+    return val
+
+
 def encode_slot(spec: dict[str, Any]) -> bytes:
     """将前端提交的改键规范编码为 4 字节固件键槽。"""
+    if not isinstance(spec, dict):
+        raise ValueError("按键映射规范必须是 JSON 对象")
     kind = spec.get("kind", "none")
+    if not isinstance(kind, str):
+        raise ValueError(f"不支持的按键映射类型: {kind!r}")
     if kind == "none":
         return bytes([0, 0, 0, 0])
     if kind == "fn":
         return bytes([0x0D, 0, 0, 0])
     if kind == "key":
-        usage = int(spec.get("usage", 0)) & 0xFF
-        mods = int(spec.get("mods", 0)) & 0xFF
+        usage = _as_int(spec.get("usage", 0), "usage", min_val=0, max_val=0xFF)
+        mods = _as_int(spec.get("mods", 0), "mods", min_val=0, max_val=0xFF)
         # 如果单独映射修饰键（0xE0..0xE7），固件要求写入 mods 字节且 usage=0
         if usage in MODIFIER_BIT_MAP:
             mods |= MODIFIER_BIT_MAP[usage]
             usage = 0
         return bytes([0x00, mods, 0x00, usage])
     if kind == "consumer":
-        c_usage = int(spec.get("usage", 0)) & 0xFFFF
+        c_usage = _as_int(spec.get("usage", 0), "usage", min_val=0, max_val=0xFFFF)
         return bytes([0x02, 0x00, (c_usage >> 8) & 0xFF, c_usage & 0xFF])
     if kind == "mouse":
-        btn = int(spec.get("button", 1)) & 0xFF
+        btn = _as_int(spec.get("button", 1), "button", min_val=0, max_val=0xFF)
         return bytes([0x01, 0x00, 0x00, btn])
     if kind == "macro":
         mode_map = {"once": 1, "hold": 2, "toggle": 4}
-        m_byte = mode_map.get(str(spec.get("macro_mode", "once")), 1)
-        count = max(1, min(255, int(spec.get("count", 1))))
-        idx = max(0, min(31, int(spec.get("macro_index", 0))))
+        macro_mode = spec.get("macro_mode", "once")
+        if not isinstance(macro_mode, str) or macro_mode not in mode_map:
+            raise ValueError(f"不支持的宏触发模式: {macro_mode!r}")
+        m_byte = mode_map[macro_mode]
+        count = _as_int(spec.get("count", 1), "count", min_val=1, max_val=255)
+        idx = _as_int(spec.get("macro_index", 0), "macro_index", min_val=0, max_val=31)
         return bytes([0x03, m_byte, count, idx])
     if kind in ("special", "raw"):
         raw = spec.get("raw")
         if not isinstance(raw, (list, tuple)) or len(raw) != 4:
             raise ValueError("special/raw 类型的 raw 字段必须是长度为 4 的列表或元组")
-        out: list[int] = []
-        for x in raw:
-            if isinstance(x, bool):
-                raise ValueError(f"raw 字节元素不能为布尔值: {x!r}")
-            try:
-                val = int(x)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"raw 字节元素必须为整数: {x!r}") from exc
-            if not (0 <= val <= 255):
-                raise ValueError(f"raw 字节元素超出有效范围 (0..255): {val}")
-            out.append(val)
+        out = [_as_int(x, "raw 字节元素", min_val=0, max_val=255) for x in raw]
         return bytes(out)
     raise ValueError(f"不支持的按键映射类型: {kind}")

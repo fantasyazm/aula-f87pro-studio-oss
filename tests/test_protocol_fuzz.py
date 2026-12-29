@@ -21,7 +21,9 @@ from backend.layout import (
 from backend.mock_device import MockF87DeviceManager
 from backend.protocol import (
     ALLOWED_WIRED_CMDS,
+    ALLOWED_WIRED_OPCODES,
     ALLOWED_WIRELESS_CMDS,
+    ALLOWED_WIRELESS_OPCODES,
     C_CMD_KEYMAP,
     C_CMD_LED,
     C_CMD_PALETTE,
@@ -141,11 +143,50 @@ class WirelessProtocolFuzzTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wireless_build_packet(W_CMD_LED, 1, 0, 0, bytes(rng.getrandbits(8) for _ in range(bad_len)))
 
+        # wireless_build_packet 字段越界或布尔值必须抛 ValueError（禁止静默截断）
+        for bad_args in (
+            (-1, 1, 0, 0),
+            (256, 1, 0, 0),
+            (True, 1, 0, 0),
+            (W_CMD_LED, 0, 0, 0),
+            (W_CMD_LED, 128, 0, 0),
+            (W_CMD_LED, True, 0, 0),
+            (W_CMD_LED, 1, -1, 0),
+            (W_CMD_LED, 1, 256, 0),
+            (W_CMD_LED, 1, 0, -1),
+            (W_CMD_LED, 1, 0, 16),
+        ):
+            with self.assertRaises(ValueError, msg=f"非法组包参数 {bad_args} 必须抛 ValueError"):
+                wireless_build_packet(*bad_args, b"")
+
+        # wireless_parse_packet 遇到非法 payload 长度 len=15 (>14) 必须丢弃返回 None
+        bad_len_pkt = bytearray(valid)
+        bad_len_pkt[4] = (0 << 4) | 15
+        bad_len_pkt[19] = wireless_checksum(bad_len_pkt)
+        self.assertIsNone(wireless_parse_packet(bad_len_pkt))
+
     def test_wireless_exhaustive_opcode_whitelist_gate(self) -> None:
+        # 独立硬编码期望集合，严禁镜像复制生产逻辑，防止循环断言掩盖闸门漏洞
+        expected_allowed = frozenset({
+            0x01, 0x41,  # W_CMD_KEYMAP 写/读
+            0x04, 0x44,  # W_CMD_LED 写/读
+            0x06,        # W_CMD_RESET（仅写，0x46 必拒）
+            0x07,        # W_CMD_ONLINE（不置读标志，0x47 必拒）
+            0x09, 0x49,  # W_CMD_PALETTE 写/读
+            0x0A, 0x4A,  # W_CMD_STATUS 写/读
+            0x88,        # W_CMD_REALTIME（仅写，0xC8 必拒）
+        })
+        self.assertEqual(ALLOWED_WIRELESS_OPCODES, expected_allowed)
+
+        # 显式验证盲审检出的 3 个未定义无线读 opcode 必须被拦截
+        for forbidden in (0x46, 0x47, 0xC8):
+            pkt = wireless_build_packet(forbidden, 1, 0, 0, b"")
+            with self.assertRaises(ValueError, msg=f"未定义无线读命令 0x{forbidden:02X} 必须被拦截"):
+                assert_safe_wireless_packet(pkt)
+
         for opcode in range(256):
             pkt = wireless_build_packet(opcode, 1, 0, 0, b"")
-            base = opcode & ~W_READ_FLAG if (opcode & W_READ_FLAG and opcode != W_CMD_REALTIME) else opcode
-            if base in ALLOWED_WIRELESS_CMDS:
+            if opcode in expected_allowed:
                 assert_safe_wireless_packet(pkt)
             else:
                 with self.assertRaises(ValueError, msg=f"未授权无线命令 0x{opcode:02X} 必须被拦截"):
@@ -208,17 +249,32 @@ class WiredProtocolFuzzTest(unittest.TestCase):
         self.assertEqual(wired_parse_reply(pkt_valid, C_CMD_LED, 0, LED_BLOCK_LEN), bytes(led_valid))
 
     def test_wired_exhaustive_opcode_whitelist_and_realtime_header_tamper(self) -> None:
+        # 独立硬编码期望集合，严禁镜像复制生产位掩码逻辑
+        expected_allowed = frozenset({
+            0x03, 0x83,  # C_CMD_KEYMAP 写/读
+            0x04, 0x84,  # C_CMD_LED 写/读
+            0x08,        # C_CMD_REALTIME（仅写，0x88 必拒且不得绕过实时帧头校验）
+            0x0A, 0x8A,  # C_CMD_PALETTE 写/读
+            0x11,        # C_CMD_RESET（仅写，0x91 必拒）
+        })
+        self.assertEqual(ALLOWED_WIRED_OPCODES, expected_allowed)
+
+        # 显式验证盲审检出的 2 个未定义有线读 opcode (0x88/0x91) 必须被拦截
+        for forbidden in (0x88, 0x91):
+            pkt = wired_build_packets(forbidden, 0, 16, bytes(16))[0]
+            with self.assertRaises(ValueError, msg=f"未定义有线读命令 0x{forbidden:02X} 必须被拦截"):
+                assert_safe_wired_packet(pkt)
+
         led_valid = bytearray(LED_BLOCK_LEN)
         led_valid[-2:] = LED_MAGIC
         for opcode in range(256):
-            base = opcode & 0x7F
             if opcode == C_CMD_REALTIME:
                 pkt = build_wired_realtime_frame({0: (10, 20, 30)})
             elif opcode == C_CMD_LED:
                 pkt = wired_build_packets(opcode, 0, LED_BLOCK_LEN, bytes(led_valid))[0]
             else:
                 pkt = wired_build_packets(opcode, 0, 16, bytes(16))[0]
-            if base in ALLOWED_WIRED_CMDS:
+            if opcode in expected_allowed:
                 assert_safe_wired_packet(pkt)
             else:
                 with self.assertRaises(ValueError, msg=f"未授权有线命令 0x{opcode:02X} 必须被拦截"):
@@ -391,9 +447,28 @@ class PayloadCodecFuzzTest(unittest.TestCase):
             self.assertEqual(len(signed), KEYMAP_BYTES)
             self.assertEqual(signed[-4:], LAYER_SIGNATURE)
 
-        # 4B 键槽编码越界与非法类型必拒
+        # 4B 键槽编码越界与非法类型必拒（统一抛 ValueError，绝不泄漏 TypeError）
         for bad_spec in (
+            "not-a-dict",
+            {"kind": 123},
             {"kind": "unknown"},
+            {"kind": "key", "usage": None},
+            {"kind": "key", "mods": None},
+            {"kind": "key", "usage": []},
+            {"kind": "key", "usage": True},
+            {"kind": "key", "usage": 256},
+            {"kind": "key", "mods": -1},
+            {"kind": "consumer", "usage": []},
+            {"kind": "consumer", "usage": None},
+            {"kind": "consumer", "usage": 0x10000},
+            {"kind": "mouse", "button": None},
+            {"kind": "mouse", "button": {}},
+            {"kind": "mouse", "button": 256},
+            {"kind": "macro", "count": None},
+            {"kind": "macro", "macro_index": []},
+            {"kind": "macro", "count": 0},
+            {"kind": "macro", "macro_index": 32},
+            {"kind": "macro", "macro_mode": "invalid"},
             {"kind": "raw", "raw": [1, 2, 3]},
             {"kind": "raw", "raw": [1, 2, 3, 4, 5]},
             {"kind": "raw", "raw": [True, 0, 0, 0]},
@@ -401,8 +476,8 @@ class PayloadCodecFuzzTest(unittest.TestCase):
             {"kind": "raw", "raw": [256, 0, 0, 0]},
             {"kind": "special", "raw": ["xx", 0, 0, 0]},
         ):
-            with self.assertRaises(ValueError):
-                encode_slot(bad_spec)
+            with self.assertRaises(ValueError, msg=f"非法键槽 {bad_spec!r} 必须抛 ValueError"):
+                encode_slot(bad_spec)  # type: ignore[arg-type]
 
         # 确定性随机 4B 原始槽解码永不崩溃且保持 4B 结构
         for _ in range(200):
